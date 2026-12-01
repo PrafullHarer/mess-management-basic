@@ -407,11 +407,13 @@ async function saveStudent(type, id) {
         btn.disabled = true; btn.textContent = 'Saving...';
         try {
             const arr = type === 'boys' ? boys : girls;
+            let adjustedRenewals = 0;
             if (id) {
                 const existing = arr.find(s => s.id === id);
                 await updateRecord(type, id, obj);
                 const idx = arr.findIndex(s => s.id === id);
-                if (idx > -1) arr[idx] = { id, ...obj };
+                const updatedSub = { id, ...obj };
+                if (idx > -1) arr[idx] = updatedSub;
                 // Log update details
                 const changes = [];
                 if (existing) {
@@ -419,6 +421,7 @@ async function saveStudent(type, id) {
                     if (safeInt(existing.amount) !== amount) changes.push(`amount ₹${safeInt(existing.amount)}→₹${amount}`);
                     if (existing.plan !== obj.plan) changes.push(`plan ${existing.plan}→${obj.plan}`);
                     if (existing.joiningDate !== jd) changes.push(`joining date changed`);
+                    adjustedRenewals = await adjustSubsequentRenewals(type, arr, existing, updatedSub);
                 }
                 addLog('Student Updated', `Updated ${name} in ${type}${changes.length > 0 ? ': ' + changes.join(', ') : ''}`);
             } else {
@@ -429,6 +432,9 @@ async function saveStudent(type, id) {
             modalDirty = false;
             closeModal(); render();
             showToast('Student saved');
+            if (adjustedRenewals > 0) {
+                setTimeout(() => showToast(`Adjusted ${adjustedRenewals} renewed mess starting date(s)`, 'warning'), 400);
+            }
         } catch (err) {
             showToast('Error: ' + err.message, 'error');
         } finally {
@@ -443,10 +449,113 @@ async function saveStudent(type, id) {
     }
 }
 
+async function adjustSubsequentRenewals(type, arr, existing, updatedSub) {
+    if (!existing || !updatedSub || !updatedSub.joiningDate) return 0;
+    const isUnusualOld = isUnusualPlan(existing.plan) || /12\s*time/i.test(existing.plan);
+    const isUnusualNew = isUnusualPlan(updatedSub.plan) || /12\s*time/i.test(updatedSub.plan);
+    if (isUnusualOld || isUnusualNew) return 0;
+
+    const toYMD = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+
+    const oldEndD = messEndDate(existing, holidays);
+    const newEndD = messEndDate(updatedSub, holidays);
+    if (!oldEndD || !newEndD || isNaN(oldEndD.getTime()) || isNaN(newEndD.getTime())) return 0;
+
+    let prevOldEndStr = toYMD(oldEndD);
+    let prevNewEndD = newEndD;
+    let prevNewEndStr = toYMD(newEndD);
+
+    if (prevOldEndStr === prevNewEndStr) return 0;
+
+    const key = (updatedSub.name || '').toLowerCase().replace(/\s+/g, '');
+    const subs = arr
+        .filter(x => (x.name || '').toLowerCase().replace(/\s+/g, '') === key)
+        .sort((a, b) => {
+            const diff = new Date(a.joiningDate || 0) - new Date(b.joiningDate || 0);
+            if (diff !== 0) return diff;
+            return a.id === updatedSub.id ? -1 : 1;
+        });
+
+    const startIdx = subs.findIndex(x => x.id === updatedSub.id);
+    if (startIdx === -1 || startIdx >= subs.length - 1) return 0;
+
+    let adjustedCount = 0;
+    for (let i = startIdx + 1; i < subs.length; i++) {
+        const nextSub = subs[i];
+        if (!nextSub.joiningDate) break;
+
+        const nextOldEndD = messEndDate(nextSub, holidays);
+        const nextOldEndStr = (nextOldEndD && !isNaN(nextOldEndD.getTime())) ? toYMD(nextOldEndD) : '';
+
+        const nextStartD = parseLocalDate(nextSub.joiningDate);
+        const wasDirectRenewal = nextSub.joiningDate === prevOldEndStr;
+        const wouldOverlap = !isNaN(nextStartD.getTime()) && nextStartD < prevNewEndD;
+
+        if (!wasDirectRenewal && !wouldOverlap) break;
+
+        if (nextSub.joiningDate !== prevNewEndStr) {
+            const newStartD = parseLocalDate(prevNewEndStr);
+            const cleanedHols = Array.isArray(nextSub.studentHolidays)
+                ? nextSub.studentHolidays.filter(h => {
+                    if (typeof h === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(h)) {
+                        return parseLocalDate(h) >= newStartD;
+                    }
+                    return true;
+                })
+                : [];
+
+            const patch = { joiningDate: prevNewEndStr, studentHolidays: cleanedHols };
+            await updateRecord(type, nextSub.id, patch);
+
+            const idx = arr.findIndex(x => x.id === nextSub.id);
+            if (idx > -1) {
+                arr[idx] = { ...arr[idx], ...patch };
+            }
+            nextSub.joiningDate = prevNewEndStr;
+            nextSub.studentHolidays = cleanedHols;
+            adjustedCount++;
+
+            addLog('Renewal Date Adjusted', `Adjusted ${nextSub.name}'s renewed ${nextSub.plan} start date to ${fmtDate(prevNewEndStr)}`);
+        }
+
+        prevOldEndStr = nextOldEndStr;
+        const nextNewEndD = messEndDate(nextSub, holidays);
+        if (!nextNewEndD || isNaN(nextNewEndD.getTime())) break;
+        prevNewEndD = nextNewEndD;
+        prevNewEndStr = toYMD(nextNewEndD);
+    }
+
+    return adjustedCount;
+}
+
 function editStudent(type, id) {
     const arr = type === 'boys' ? boys : girls;
     const s = arr.find(x => x.id === id);
     if (s) openStudentModal(type, s);
+}
+
+const PAST_STUDENTS_FALLBACK_KEY = 'mess_manager_past_students';
+
+function stripUndefined(obj) {
+    const clean = {};
+    Object.keys(obj || {}).forEach(k => {
+        if (obj[k] !== undefined) clean[k] = obj[k];
+    });
+    return clean;
+}
+
+function getLocalPastStudents() {
+    try {
+        return JSON.parse(localStorage.getItem(PAST_STUDENTS_FALLBACK_KEY) || '[]');
+    } catch {
+        return [];
+    }
+}
+
+function saveLocalPastStudents(list) {
+    try {
+        localStorage.setItem(PAST_STUDENTS_FALLBACK_KEY, JSON.stringify(list || []));
+    } catch {}
 }
 
 async function deleteStudent(type, id) {
@@ -459,21 +568,48 @@ async function deleteStudent(type, id) {
     const isJustAPlan = otherPlans.length > 0;
 
     const confirmMsg = isJustAPlan 
-        ? `Delete this specific plan for <b>${s.name}</b> (${s.plan} joined ${fmtDate(s.joiningDate)})?`
-        : `Delete <b>${s.name}</b> and all their records? This cannot be undone.`;
+        ? `Move this specific plan for <b>${escapeHtml(s.name)}</b> (${escapeHtml(s.plan)} joined ${fmtDate(s.joiningDate)}) to Past Students?`
+        : `Move <b>${escapeHtml(s.name)}</b> to Past Students?`;
 
     openConfirmModal(confirmMsg, async () => {
         try {
+            const { id: _ignoreId, _totalPending, _subCount, ...rawClean } = s;
+            const archivePayload = stripUndefined({
+                ...rawClean,
+                originalType: type,
+                deletedAt: new Date().toISOString()
+            });
+
+            let archived = null;
+            let usedLocalFallback = false;
+            try {
+                archived = await addRecord('pastStudents', archivePayload);
+            } catch (archErr) {
+                if ((archErr && archErr.code === 'permission-denied') || /permission/i.test(archErr?.message || '')) {
+                    archived = { id: 'local_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), ...archivePayload, _localOnly: true };
+                    const localList = getLocalPastStudents();
+                    localList.unshift(archived);
+                    saveLocalPastStudents(localList);
+                    usedLocalFallback = true;
+                } else {
+                    throw archErr;
+                }
+            }
+            pastStudents.unshift(archived);
+
             await deleteRecord(type, id);
             if (type === 'boys') boys = boys.filter(x => x.id !== id);
             else girls = girls.filter(x => x.id !== id);
 
-            const logTag = isJustAPlan ? 'Plan Deleted' : 'Student Deleted';
-            const logMsg = isJustAPlan ? `${s.name}: Deleted ${s.plan} plan starting ${fmtDate(s.joiningDate)}` : `Deleted ${s.name} completely from ${type}`;
+            const logTag = isJustAPlan ? 'Plan Moved to Past Students' : 'Moved to Past Students';
+            const logMsg = isJustAPlan ? `${s.name}: Moved ${s.plan} plan starting ${fmtDate(s.joiningDate)} to Past Students` : `Moved ${s.name} from ${type} to Past Students`;
             
             addLog(logTag, logMsg);
             render(); 
-            showToast(isJustAPlan ? 'Plan deleted' : 'Student deleted');
+            showToast(isJustAPlan ? 'Plan moved to Past Students' : 'Moved to Past Students');
+            if (usedLocalFallback) {
+                setTimeout(() => showToast('Saved locally — add pastStudents rule in Firestore to sync', 'warning'), 400);
+            }
         } catch (err) {
             showToast('Error: ' + err.message, 'error');
         }
@@ -1059,6 +1195,7 @@ function openSettingsModal() {
     <div class="form-group"><label>Boys Group Link</label><input id="cfgBoysGrp" type="text" value="${escapeHtml(cfg.boysGroupLink)}"></div>
     <div class="form-group"><label>Girls Group Link</label><input id="cfgGirlsGrp" type="text" value="${escapeHtml(cfg.girlsGroupLink)}"></div>
     <div style="margin-top:20px; margin-bottom:8px; font-size:13px; font-weight:700; color:var(--text2); text-transform:uppercase; letter-spacing:.5px;">Database Tasks</div>
+    <button class="btn btn-secondary" onclick="openPastStudentsModal()" style="margin-bottom:10px;display:flex;align-items:center;justify-content:center;gap:8px;"><span style="font-size:16px">🗂️</span> Past Students (${pastStudents.length})</button>
     <button class="btn btn-secondary" onclick="cleanOldHolidaysForAll()" style="margin-bottom:12px;display:flex;align-items:center;justify-content:center;gap:8px;"><span style="font-size:16px">🧹</span> Clean Up Past Personal Holidays</button>
     <div style="margin-top:20px; margin-bottom:8px; font-size:13px; font-weight:700; color:var(--text2); text-transform:uppercase; letter-spacing:.5px;">Message Templates</div>
     <div class="form-group"><label>Welcome Message</label><textarea id="cfgWelcome" rows="12">${escapeHtml(cfg.welcomeTemplate)}</textarea>${varsHelp}</div>
@@ -1089,18 +1226,148 @@ function saveSettingsFromModal() {
     addLog('Settings Updated', 'Updated mess settings');
 }
 
+/* ===== PAST STUDENTS MODAL ===== */
+function openPastStudentsModal() {
+    const html = `<h2>🗂️ Past Students (${pastStudents.length})</h2>
+    <input id="pastStudentsSearch" class="search-bar" type="text" placeholder="Search name, mobile, plan..." oninput="renderPastStudentsList()" style="margin-bottom:12px;">
+    <div id="pastStudentsListWrap" style="max-height:58vh; overflow-y:auto; padding-right:4px;"></div>
+    <div style="margin-top:16px; display:flex; gap:10px;">
+        <button class="btn btn-secondary" onclick="openSettingsModal()" style="flex:1;">← Back to Settings</button>
+        <button class="btn btn-primary" onclick="closeModal()" style="flex:1;">Close</button>
+    </div>`;
+    openModal(html);
+    renderPastStudentsList();
+}
+
+function renderPastStudentsList() {
+    const wrap = document.getElementById('pastStudentsListWrap');
+    if (!wrap) return;
+
+    const q = (document.getElementById('pastStudentsSearch')?.value || '').trim().toLowerCase();
+    const sorted = [...pastStudents].sort((a, b) => new Date(b.deletedAt || 0) - new Date(a.deletedAt || 0));
+    const filtered = sorted.filter(s => {
+        if (!q) return true;
+        return (s.name || '').toLowerCase().includes(q)
+            || (s.mobile || '').toLowerCase().includes(q)
+            || (s.plan || '').toLowerCase().includes(q)
+            || (s.originalType || '').toLowerCase().includes(q);
+    });
+
+    if (filtered.length === 0) {
+        wrap.innerHTML = `<div class="empty-state" style="padding:28px 16px;">${pastStudents.length === 0 ? 'No past students archived yet.' : 'No matching past students found.'}</div>`;
+        return;
+    }
+
+    let html = '<div style="display:flex; flex-direction:column; gap:10px;">';
+    filtered.forEach(s => {
+        const typeLabel = s.originalType === 'girls' ? 'Girls' : 'Boys';
+        const typeColor = s.originalType === 'girls' ? '#e91e8f' : 'var(--primary)';
+        const pend = Math.max(0, safeInt(s.amount) - safeInt(s.paid));
+        const delDate = s.deletedAt ? fmtDate(s.deletedAt.slice(0, 10)) : '—';
+
+        html += `
+        <div style="background:var(--bg); border:1px solid var(--border); border-radius:10px; padding:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:6px; flex-wrap:wrap;">
+                <div>
+                    <div style="font-weight:700; font-size:15px; color:var(--text);">${escapeHtml(s.name || 'Unnamed')}</div>
+                    <div style="font-size:12px; color:var(--text2); margin-top:2px;">
+                        ${s.mobile ? `📱 ${escapeHtml(s.mobile)} · ` : ''}${escapeHtml(s.plan || 'N/A')} · Joined ${s.joiningDate ? fmtDate(s.joiningDate) : 'N/A'}
+                    </div>
+                </div>
+                <span class="badge" style="background:${typeColor}15; color:${typeColor}; font-size:11px;">${typeLabel}</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--text2); padding-top:8px; border-top:1px solid var(--border);">
+                <div>
+                    <span>Amt ${fmtMoney(s.amount)}</span> · 
+                    <span style="color:var(--green);">Paid ${fmtMoney(s.paid)}</span> · 
+                    <span style="color:${pend > 0 ? 'var(--red)' : 'var(--green)'}; font-weight:600;">Due ${fmtMoney(pend)}</span>
+                    <span style="color:var(--text3);"> · Removed ${delDate}</span>
+                </div>
+                <div style="display:flex; gap:6px;">
+                    <button class="btn btn-secondary" style="width:auto; padding:4px 10px; font-size:12px; color:var(--primary); border-color:var(--primary);" onclick="restorePastStudent('${s.id}')">Restore</button>
+                    <button class="btn btn-secondary" style="width:auto; padding:4px 10px; font-size:12px; color:var(--red);" onclick="permanentlyDeletePastStudent('${s.id}')">Delete Forever</button>
+                </div>
+            </div>
+        </div>`;
+    });
+    html += '</div>';
+    wrap.innerHTML = html;
+}
+
+async function restorePastStudent(id) {
+    const s = pastStudents.find(x => x.id === id);
+    if (!s) return;
+
+    const targetType = s.originalType === 'girls' ? 'girls' : 'boys';
+    const { id: _ignoreId, originalType: _orig, deletedAt: _del, _localOnly: _loc, ...rawRestored } = s;
+    const restoredData = stripUndefined(rawRestored);
+
+    try {
+        showLoading();
+        const restored = await addRecord(targetType, restoredData);
+        if (targetType === 'boys') boys.push(restored);
+        else girls.push(restored);
+
+        if (s._localOnly || String(id).startsWith('local_')) {
+            saveLocalPastStudents(getLocalPastStudents().filter(x => x.id !== id));
+        } else {
+            await deleteRecord('pastStudents', id);
+        }
+        pastStudents = pastStudents.filter(x => x.id !== id);
+
+        hideLoading();
+        addLog('Student Restored', `Restored ${s.name} to ${targetType} from Past Students`);
+        render();
+        openPastStudentsModal();
+        showToast(`Restored ${s.name} to ${targetType}`);
+    } catch (err) {
+        hideLoading();
+        showToast('Error restoring student: ' + err.message, 'error');
+    }
+}
+
+function permanentlyDeletePastStudent(id) {
+    const s = pastStudents.find(x => x.id === id);
+    if (!s) return;
+
+    openConfirmModal(`Permanently delete <b>${escapeHtml(s.name)}</b> from Past Students? This cannot be undone.`, async () => {
+        try {
+            if (s._localOnly || String(id).startsWith('local_')) {
+                saveLocalPastStudents(getLocalPastStudents().filter(x => x.id !== id));
+            } else {
+                await deleteRecord('pastStudents', id);
+            }
+            pastStudents = pastStudents.filter(x => x.id !== id);
+            addLog('Student Permanently Deleted', `Permanently deleted ${s.name} from Past Students`);
+            openPastStudentsModal();
+            showToast('Permanently deleted');
+        } catch (err) {
+            showToast('Error: ' + err.message, 'error');
+        }
+    }, () => {
+        openPastStudentsModal();
+    });
+}
+
+function mergePastStudents(remoteList) {
+    const localList = getLocalPastStudents();
+    const seen = new Set((remoteList || []).map(x => x.id));
+    return [...(remoteList || []), ...localList.filter(x => !seen.has(x.id))];
+}
+
 /* ===== REFRESH DATA ===== */
 async function refreshData() {
     try {
         showLoading();
-        const [b, g, h, d, l] = await Promise.all([
+        const [b, g, h, d, l, ps] = await Promise.all([
             loadCollection('boys').catch(e => { console.warn('boys load error:', e); return []; }),
             loadCollection('girls').catch(e => { console.warn('girls load error:', e); return []; }),
             loadCollection('holidays').catch(e => { console.warn('holidays load error:', e); return []; }),
             loadCollection('dailyEntries').catch(e => { console.warn('dailyEntries load error:', e); return []; }),
-            loadCollection('logs').catch(e => { console.warn('logs load error:', e); return []; })
+            loadCollection('logs').catch(e => { console.warn('logs load error:', e); return []; }),
+            loadCollection('pastStudents').catch(e => { console.warn('pastStudents load error:', e); return []; })
         ]);
-        boys = b; girls = g; holidays = h; dailyEntries = d; activityLogs = l;
+        boys = b; girls = g; holidays = h; dailyEntries = d; activityLogs = l; pastStudents = mergePastStudents(ps);
         activityLogs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
         hideLoading();
         render();
@@ -1111,18 +1378,77 @@ async function refreshData() {
     }
 }
 
-/* ===== INIT ===== */
-async function initApp() {
+/* ===== STUDENT PORTAL INIT & REFRESH ===== */
+async function loadStudentPortalData(silent = false) {
+    const mobile = getStudentMobile();
+    if (!mobile) {
+        hideLoading();
+        return;
+    }
     try {
         showLoading();
-        const [b, g, h, d, l] = await Promise.all([
+        const [hols, res] = await Promise.all([
+            loadCollection('holidays').catch(() => []),
+            findStudentRecordsByMobile(mobile)
+        ]);
+        holidays = hols;
+        const hasBoys = res.boysMatches && res.boysMatches.length > 0;
+        const type = hasBoys ? 'boys' : 'girls';
+        const matches = hasBoys ? res.boysMatches : (res.girlsMatches || []);
+
+        if (type === 'boys') {
+            boys = matches;
+            girls = [];
+        } else {
+            girls = matches;
+            boys = [];
+        }
+
+        hideLoading();
+        renderStudentPortal(matches, type);
+        if (!silent && matches.length > 0) {
+            showToast('Mess details updated', 'success');
+        }
+    } catch (err) {
+        hideLoading();
+        showToast('Failed to load mess details: ' + err.message, 'error');
+        renderStudentPortal([], 'boys');
+    }
+}
+
+async function initStudentPortal() {
+    await loadStudentPortalData(true);
+}
+
+async function refreshStudentPortal() {
+    await loadStudentPortalData(false);
+}
+
+/* ===== INIT ===== */
+async function initApp() {
+    const role = typeof getAuthRole === 'function' ? getAuthRole() : 'admin';
+
+    if (role === 'student') {
+        await initStudentPortal();
+        return;
+    }
+
+    if (role !== 'admin') {
+        hideLoading();
+        return;
+    }
+
+    try {
+        showLoading();
+        const [b, g, h, d, l, ps] = await Promise.all([
             loadCollection('boys').catch(e => { console.warn('boys load error:', e); return []; }),
             loadCollection('girls').catch(e => { console.warn('girls load error:', e); return []; }),
             loadCollection('holidays').catch(e => { console.warn('holidays load error:', e); return []; }),
             loadCollection('dailyEntries').catch(e => { console.warn('dailyEntries load error:', e); return []; }),
-            loadCollection('logs').catch(e => { console.warn('logs load error:', e); return []; })
+            loadCollection('logs').catch(e => { console.warn('logs load error:', e); return []; }),
+            loadCollection('pastStudents').catch(e => { console.warn('pastStudents load error:', e); return []; })
         ]);
-        boys = b; girls = g; holidays = h; dailyEntries = d; activityLogs = l;
+        boys = b; girls = g; holidays = h; dailyEntries = d; activityLogs = l; pastStudents = mergePastStudents(ps);
         activityLogs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
         hideLoading();
         render();

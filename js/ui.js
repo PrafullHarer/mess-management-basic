@@ -91,7 +91,7 @@ function openBatchReminders(type) {
     batchList = getUniqueStudents(arr).filter(s => {
         const key = (s.name || '').toLowerCase().replace(/\s+/g, '');
         const allSubs = arr.filter(x => (x.name || '').toLowerCase().replace(/\s+/g, '') === key);
-        const totalPend = allSubs.reduce((acc, x) => acc + Math.max(0, safeInt(x.amount) - safeInt(x.paid)), 0);
+        const totalPend = getEffectivePendingDues(allSubs);
         s._batchPending = totalPend;
         return totalPend > 0;
     }).sort((a, b) => b._batchPending - a._batchPending); // Sort by highest dues first
@@ -116,7 +116,7 @@ function renderBatchStep(type) {
     const arr = type === 'boys' ? boys : girls;
     const key = (s.name || '').toLowerCase().replace(/\s+/g, '');
     const allSubs = arr.filter(x => (x.name || '').toLowerCase().replace(/\s+/g, '') === key);
-    const pend = allSubs.reduce((acc, x) => acc + Math.max(0, safeInt(x.amount) - safeInt(x.paid)), 0);
+    const pend = getEffectivePendingDues(allSubs);
     const cfg = getConfig();
     const th = totalHolidays(s, holidays);
     const endD = messEndDate(s, holidays);
@@ -254,7 +254,7 @@ function renderDuesModalHtml(type) {
         if (!seenNames.has(key)) {
             seenNames.add(key);
             const allSubs = arr.filter(x => x.name.toLowerCase().replace(/\s+/g, '') === key);
-            const pending = allSubs.reduce((acc, x) => acc + Math.max(0, safeInt(x.amount) - safeInt(x.paid)), 0);
+            const pending = getEffectivePendingDues(allSubs);
 
             const st = studentStatus(s, holidays);
             const isUnusual = isUnusualPlan(s.plan) || /12\s*time/i.test(s.plan);

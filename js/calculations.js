@@ -218,6 +218,25 @@ function remainingMeals(s, hols) {
     } catch { return 0; }
 }
 
+/* ===== CYCLE-AWARE DUES HELPERS ===== */
+function isSubscriptionStarted(s) {
+    if (!s || !s.joiningDate) return true;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const startD = parseLocalDate(s.joiningDate);
+    if (isNaN(startD.getTime())) return true;
+    startD.setHours(0, 0, 0, 0);
+    return startD <= today;
+}
+
+function getEffectivePendingDues(subs) {
+    if (!Array.isArray(subs)) return 0;
+    return subs.reduce((acc, x) => {
+        if (!isSubscriptionStarted(x)) return acc;
+        return acc + Math.max(0, safeInt(x.amount) - safeInt(x.paid));
+    }, 0);
+}
+
 /* ===== STUDENT STATUS ===== */
 function studentStatus(s, hols) {
     if (isUnusualPlan(s.plan)) {
@@ -229,7 +248,7 @@ function studentStatus(s, hols) {
         const endD = messEndDate(s, hols);
         const pending = safeInt(s.amount) - safeInt(s.paid);
         const rem = remainingMeals(s, hols);
-        const hasDues = safeInt(s.amount) > 0 && pending > 0;
+        const hasDues = isSubscriptionStarted(s) && safeInt(s.amount) > 0 && pending > 0;
         const isOver = today > endD;
 
         if (isOver && hasDues) return { label: 'Mess Over', color: '#dc2626', dot: '🔴', secondary: { label: `₹${pending} Due`, color: '#ca8a04' } };

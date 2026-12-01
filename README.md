@@ -148,6 +148,10 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    match /pastStudents/{document} {
+      allow read, write: if true;
+    }
+
     // Deny access to any other paths
     match /{document=**} {
       allow read, write: if false;

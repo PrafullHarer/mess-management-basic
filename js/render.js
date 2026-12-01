@@ -113,7 +113,7 @@ function renderStudents(type) {
         if (!seenDedup.has(key)) {
             seenDedup.add(key);
             const allSubs = arr.filter(x => x.name.toLowerCase().replace(/\s+/g, '') === key);
-            s._totalPending = allSubs.reduce((acc, x) => acc + Math.max(0, safeInt(x.amount) - safeInt(x.paid)), 0);
+            s._totalPending = getEffectivePendingDues(allSubs);
             s._subCount = allSubs.length;
             uniqueAll.push(s);
         }
@@ -335,7 +335,7 @@ function openHistoryModal(name, type) {
     // Summary stats
     const totalPaid = subs.reduce((acc, s) => acc + safeInt(s.paid), 0);
     const totalAmt = subs.reduce((acc, s) => acc + safeInt(s.amount), 0);
-    const totalDue = Math.max(0, totalAmt - totalPaid);
+    const totalDue = getEffectivePendingDues(subs);
 
     let bodyHtml = `
     <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; margin-bottom:16px; text-align:center;">
@@ -582,4 +582,236 @@ function renderDaily() {
     });
     h += `</div></div>`; // close daily-content and daily-desktop-layout
     document.getElementById('tabDaily').innerHTML = h;
+}
+
+/* ===== STUDENT PORTAL ===== */
+function renderStudentPortal(records, type) {
+    const portal = document.getElementById('studentPortal');
+    if (!portal) return;
+
+    const cfg = getConfig();
+    const messName = cfg.messName || 'Mess Manager';
+
+    if (!records || records.length === 0) {
+        portal.innerHTML = `
+        <div class="header">
+            <div style="display:flex; align-items:center; gap:10px;">
+                <h1>${escapeHtml(messName)}</h1>
+                <span class="badge" style="background:var(--primary-light); color:var(--primary); font-size:11px;">Student Portal</span>
+            </div>
+            <div class="header-actions">
+                <button onclick="logout()" title="Logout" style="color:var(--red);">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                        <polyline points="16 17 21 12 16 7"></polyline>
+                        <line x1="21" y1="12" x2="9" y2="12"></line>
+                    </svg>
+                </button>
+            </div>
+        </div>
+        <div class="student-portal-container">
+            <div class="empty-state" style="margin-top:40px;">
+                <p style="font-size:16px; font-weight:600; margin-bottom:8px;">No mess records found</p>
+                <p style="font-size:13px; color:var(--text2); margin-bottom:16px;">Please contact the mess administrator if you think this is an error.</p>
+                <button class="btn btn-primary" onclick="logout()">Back to Login</button>
+            </div>
+        </div>`;
+        return;
+    }
+
+    const sorted = [...records].sort((a, b) => new Date(b.joiningDate || 0) - new Date(a.joiningDate || 0));
+    const latest = sorted[0];
+    const pastSubs = sorted.slice(1);
+
+    const st = studentStatus(latest, holidays);
+    const isUnusual = isUnusualPlan(latest.plan) || /12\s*time/i.test(latest.plan);
+    const endD = !isUnusual ? messEndDate(latest, holidays) : null;
+    const rem = !isUnusual ? safeInt(remainingMeals(latest, holidays)) : null;
+    const tm = !isUnusual ? safeInt(totalMeals(latest.plan)) : null;
+    const pct = (tm && tm > 0) ? Math.min(100, Math.round((rem / tm) * 100)) : 0;
+    const pColor = pct > 40 ? 'var(--green)' : pct > 15 ? 'var(--orange)' : 'var(--red)';
+    const pend = isSubscriptionStarted(latest) ? Math.max(0, safeInt(latest.amount) - safeInt(latest.paid)) : 0;
+    const totalDueAll = getEffectivePendingDues(sorted);
+
+    const personalHolCount = Array.isArray(latest.studentHolidays) ? latest.studentHolidays.length : 0;
+    const sim = (!isUnusual && latest.joiningDate) ? simulatePlan(latest, holidays) : null;
+    const globalHolCount = sim ? sim.history.filter(d => d.isHoliday && d.globalHol).length : 0;
+
+    const dietClass = (latest.diet || '').toLowerCase().includes('non') ? 'badge-nonveg' : 'badge-veg';
+    const categoryLabel = type === 'boys' ? 'Boys Mess' : 'Girls Mess';
+    const upiLink = (totalDueAll > 0 && cfg.upiId)
+        ? `upi://pay?pa=${encodeURIComponent(cfg.upiId)}&pn=${encodeURIComponent(messName)}&am=${totalDueAll}&cu=INR`
+        : '';
+
+    let h = `
+    <div class="header">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <h1>${escapeHtml(messName)}</h1>
+            <span class="badge" style="background:var(--primary-light); color:var(--primary); font-size:11px;">Student Portal</span>
+        </div>
+        <div class="header-actions">
+            <button onclick="refreshStudentPortal()" title="Refresh Details">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="23 4 23 10 17 10"/>
+                    <polyline points="1 20 1 14 7 14"/>
+                    <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+                </svg>
+            </button>
+            <button onclick="toggleTheme()" title="Toggle Theme">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                </svg>
+            </button>
+            <button onclick="logout()" title="Logout" style="color:var(--red);">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                    <polyline points="16 17 21 12 16 7"></polyline>
+                    <line x1="21" y1="12" x2="9" y2="12"></line>
+                </svg>
+            </button>
+        </div>
+    </div>
+
+    <div class="student-portal-container">
+        <!-- Welcome Profile Banner -->
+        <div class="student-portal-welcome">
+            <div>
+                <div style="font-size:12px; color:var(--text2); text-transform:uppercase; letter-spacing:0.6px; font-weight:600;">${categoryLabel}</div>
+                <h2 style="font-size:22px; font-weight:700; color:var(--text); margin-top:2px;">${escapeHtml(latest.name)}</h2>
+                <div style="font-size:13px; color:var(--text2); margin-top:2px;">📱 ${escapeHtml(latest.mobile || getStudentMobile())}</div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <span class="badge ${dietClass}">${escapeHtml(latest.diet || 'Veg')}</span>
+                <span class="badge" style="background:${st.color}15; color:${st.color}; font-weight:600;">
+                    <span class="status-dot" style="background:${st.color}"></span>${st.label}
+                </span>
+            </div>
+        </div>
+
+        <!-- Last / Current Mess Details Card -->
+        <div class="student-portal-card">
+            <div class="student-portal-card-head">
+                <div>
+                    <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.6px; color:var(--text3); font-weight:700;">Last Mess Subscription</div>
+                    <div style="font-size:19px; font-weight:700; color:var(--text); margin-top:4px;">${escapeHtml(latest.plan || 'N/A')}</div>
+                </div>
+                ${!isUnusual ? `<button class="btn btn-secondary" style="width:auto; padding:8px 14px; font-size:13px;" onclick="openCalendarModal('${type}', '${latest.id}')">📅 View Meal Calendar</button>` : ''}
+            </div>
+
+            <div class="student-portal-stats-grid">
+                <div class="student-portal-stat">
+                    <div class="stat-label">Joining Date</div>
+                    <div class="stat-val">${latest.joiningDate ? fmtDate(latest.joiningDate) : 'N/A'}</div>
+                </div>
+                <div class="student-portal-stat">
+                    <div class="stat-label">Mess End Date</div>
+                    <div class="stat-val">${endD ? fmtDate(endD) : 'Manual Plan'}</div>
+                </div>
+                <div class="student-portal-stat">
+                    <div class="stat-label">Personal Holidays</div>
+                    <div class="stat-val">${personalHolCount} day${personalHolCount === 1 ? '' : 's'}</div>
+                </div>
+                <div class="student-portal-stat">
+                    <div class="stat-label">Global Holidays</div>
+                    <div class="stat-val">${globalHolCount} day${globalHolCount === 1 ? '' : 's'}</div>
+                </div>
+            </div>
+
+            ${rem !== null ? `
+            <div style="margin-top:18px;">
+                <div style="display:flex; justify-content:space-between; font-size:13px; margin-bottom:6px;">
+                    <span style="color:var(--text2); font-weight:500;">Meals Remaining</span>
+                    <span style="font-weight:700; color:var(--text);">${rem} / ${tm} meals</span>
+                </div>
+                <div class="progress-wrap" style="height:8px;">
+                    <div class="progress-bar" style="width:${pct}%; background:${pColor};"></div>
+                </div>
+            </div>` : `<div style="margin-top:14px; font-size:13px; color:var(--text2);">Manual tracking plan — meal count is tracked directly by the mess manager.</div>`}
+
+            <div class="student-portal-money">
+                <div>
+                    <div class="stat-label">Total Fee</div>
+                    <div class="stat-val">${fmtMoney(latest.amount)}</div>
+                </div>
+                <div>
+                    <div class="stat-label">Paid</div>
+                    <div class="stat-val" style="color:var(--green);">${fmtMoney(latest.paid)}</div>
+                </div>
+                <div>
+                    <div class="stat-label">Pending Due</div>
+                    <div class="stat-val" style="color:${pend > 0 ? 'var(--red)' : 'var(--green)'};">${fmtMoney(pend)}</div>
+                </div>
+            </div>
+
+            ${latest.paymentNotes ? `<div style="margin-top:12px; font-size:12px; color:var(--text2); background:var(--inputBg); padding:10px 12px; border-radius:8px;">📝 <strong>Notes:</strong> ${escapeHtml(latest.paymentNotes)}</div>` : ''}
+
+            ${upiLink ? `
+            <div style="margin-top:16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:12px 14px; border-radius:10px; background:var(--primary-light); border:1px solid var(--primary);">
+                <div style="font-size:13px; color:var(--text);">
+                    <strong>Total Pending Due: ${fmtMoney(totalDueAll)}</strong>
+                    <div style="font-size:12px; color:var(--text2);">UPI ID: ${escapeHtml(cfg.upiId)}</div>
+                </div>
+                <a href="${upiLink}" class="btn btn-primary" style="width:auto; padding:9px 18px; font-size:13px; text-decoration:none;">Pay Due via UPI</a>
+            </div>` : ''}
+        </div>`;
+
+    const totalPaidAll = sorted.reduce((acc, r) => acc + safeInt(r.paid), 0);
+
+    h += `
+        <div class="insights-section" style="margin-top:24px;">
+            <div class="section-title" style="display:flex; justify-content:space-between; align-items:center;">
+                <span>📋 Past Mess History (${pastSubs.length})</span>
+                ${sorted.length > 1 ? `<span style="font-size:12px; font-weight:500; color:var(--text2); text-transform:none; letter-spacing:0;">Total Paid: <strong style="color:var(--green);">${fmtMoney(totalPaidAll)}</strong> · Subscriptions: <strong>${sorted.length}</strong></span>` : ''}
+            </div>`;
+
+    if (pastSubs.length === 0) {
+        h += `
+            <div class="student-portal-history-item" style="text-align:center; padding:24px 16px; color:var(--text2); font-size:13px;">
+                No past mess subscriptions found. Your previous renewals will appear here.
+            </div>`;
+    } else {
+        h += `<div class="student-portal-history-list">`;
+
+        pastSubs.forEach((s, idx) => {
+            const pSt = studentStatus(s, holidays);
+            const pUnusual = isUnusualPlan(s.plan) || /12\s*time/i.test(s.plan);
+            const pEnd = !pUnusual ? messEndDate(s, holidays) : null;
+            const pPend = Math.max(0, safeInt(s.amount) - safeInt(s.paid));
+            const pHolCount = Array.isArray(s.studentHolidays) ? s.studentHolidays.length : 0;
+            const pCalBtn = !pUnusual ? `<button class="btn btn-secondary" style="width:auto; padding:4px 10px; font-size:12px;" onclick="openCalendarModal('${type}', '${s.id}')">📅 Calendar</button>` : '';
+
+            h += `
+            <div class="student-portal-history-item">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:8px; flex-wrap:wrap;">
+                    <div>
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <span style="font-weight:700; font-size:15px; color:var(--text);">${escapeHtml(s.plan || 'N/A')}</span>
+                            <span class="badge" style="background:var(--border); color:var(--text2); font-size:10px;">Past #${pastSubs.length - idx}</span>
+                        </div>
+                        <div style="font-size:12px; color:var(--text2); margin-top:4px;">
+                            📅 ${s.joiningDate ? fmtDate(s.joiningDate) : 'N/A'}${pEnd ? ' → ' + fmtDate(pEnd) : ''}
+                            ${pHolCount > 0 ? ` · 🏖️ ${pHolCount} personal holiday${pHolCount === 1 ? '' : 's'}` : ''}
+                        </div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        ${pCalBtn}
+                        <span class="badge" style="background:${pSt.color}15; color:${pSt.color}; font-size:11px;">${pSt.label}</span>
+                    </div>
+                </div>
+                <div style="display:flex; gap:16px; font-size:13px; color:var(--text2); flex-wrap:wrap; padding-top:8px; border-top:1px solid var(--border);">
+                    <span>Amt: <strong style="color:var(--text);">${fmtMoney(s.amount)}</strong></span>
+                    <span>Paid: <strong style="color:var(--green);">${fmtMoney(s.paid)}</strong></span>
+                    <span>Due: <strong style="color:${pPend > 0 ? 'var(--red)' : 'var(--green)'};">${fmtMoney(pPend)}</strong></span>
+                </div>
+                ${s.paymentNotes ? `<div style="margin-top:8px; font-size:12px; color:var(--text2); background:var(--bg); padding:6px 10px; border-radius:6px;">📝 ${escapeHtml(s.paymentNotes)}</div>` : ''}
+            </div>`;
+        });
+
+        h += `</div>`;
+    }
+
+    h += `</div>`;
+
+    h += `</div>`;
+    portal.innerHTML = h;
 }

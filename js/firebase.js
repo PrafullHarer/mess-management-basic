@@ -40,6 +40,7 @@ let boys = [];
 let girls = [];
 let holidays = [];
 let dailyEntries = [];
+let pastStudents = [];
 let currentTab = 'Dashboard';
 let boysSearch = '', girlsSearch = '', boysFilter = 'All', girlsFilter = 'All';
 let boysSort = 'Newest', girlsSort = 'Newest';
@@ -53,7 +54,7 @@ async function loadCollection(name) {
     try {
         const fetchPromise = db.collection(name).get();
         const timeoutPromise = new Promise((_, reject) => 
-            setTimeout(() => reject(new Error(`Connection timeout loading '${name}'`)), 2000)
+            setTimeout(() => reject(new Error(`Connection timeout loading '${name}'`)), 12000)
         );
         const snap = await Promise.race([fetchPromise, timeoutPromise]);
         return snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
@@ -88,4 +89,65 @@ async function deleteRecord(collection, id) {
         throw new Error('Database connection is not available.');
     }
     await db.collection(collection).doc(id).delete();
+}
+
+async function findStudentRecordsByMobile(normalizedMobile) {
+    if (!db) {
+        throw new Error('Database connection is not available.');
+    }
+    const norm = String(normalizedMobile || '').replace(/[^\d]/g, '').slice(-10);
+    if (!norm) return { boysMatches: [], girlsMatches: [] };
+
+    const queryCollection = async (col) => {
+        const snap = await db.collection(col).where('mobile', '==', norm).get();
+        return snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    };
+
+    const timeout = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Connection timeout looking up student records')), 15000)
+    );
+
+    let [boysMatches, girlsMatches] = await Promise.race([
+        Promise.all([queryCollection('boys'), queryCollection('girls')]),
+        timeout
+    ]);
+
+    // Fallback: if mobile was stored with country code or formatting, scan and normalize
+    if (boysMatches.length === 0 && girlsMatches.length === 0) {
+        const [allBoys, allGirls] = await Promise.all([
+            loadCollection('boys').catch(() => []),
+            loadCollection('girls').catch(() => [])
+        ]);
+        const matchFn = s => String(s.mobile || '').replace(/[^\d]/g, '').slice(-10) === norm;
+        boysMatches = allBoys.filter(matchFn);
+        girlsMatches = allGirls.filter(matchFn);
+    }
+
+    // Also include older subscriptions for the same student name if their mobile field was left blank
+    const includeUnnamedHistory = async (col, matches) => {
+        if (matches.length === 0) return matches;
+        const nameKeys = new Set(matches.map(m => (m.name || '').toLowerCase().replace(/\s+/g, '')).filter(Boolean));
+        if (nameKeys.size === 0) return matches;
+        try {
+            const all = await loadCollection(col);
+            const seenIds = new Set(matches.map(m => m.id));
+            all.forEach(s => {
+                if (seenIds.has(s.id)) return;
+                const sKey = (s.name || '').toLowerCase().replace(/\s+/g, '');
+                const sMob = String(s.mobile || '').replace(/[^\d]/g, '').slice(-10);
+                if (nameKeys.has(sKey) && (!sMob || sMob === norm)) {
+                    matches.push(s);
+                    seenIds.add(s.id);
+                }
+            });
+        } catch {
+            // Keep existing mobile-matched records if full scan fails
+        }
+        return matches;
+    };
+
+    if (boysMatches.length > 0) boysMatches = await includeUnnamedHistory('boys', boysMatches);
+    if (girlsMatches.length > 0) girlsMatches = await includeUnnamedHistory('girls', girlsMatches);
+
+    return { boysMatches, girlsMatches };
 }
